@@ -368,6 +368,16 @@ export class Bus {
     const waiterId = waiter != null ? String(waiter) : newId("w");
     for (const sub of subs) this.#claim(sub, waiterId);
     const deadline = waitMs < 0 ? Infinity : this.now() + waitMs;
+    // F213: a session is seen for as long as it waits, so the moment its wait ends counts too. Otherwise a session that
+    // waited all night (a Stop hook) looked hours idle the instant its wait ended, and the sweep removed it before it
+    // waited again.
+    try { return await this.#wait(principal, target, subs, { deadline, waiterId, count, signal }); } finally {
+      const at = this.now();
+      for (const sub of subs) this.store.touchSubscription(sub.id, at);
+    }
+  }
+
+  async #wait(principal, target, subs, { deadline, waiterId, count, signal }) {
     for (;;) {
       const leased = [];
       for (const sub of subs) {
@@ -535,9 +545,16 @@ export class Bus {
 
   // --- housekeeping ------------------------------------------------------------------------
 
-  /** Drop idle subscriptions and old events. Called periodically by the server. */
-  sweep({ subscriptionIdleMs = 6 * 3_600_000 } = {}) {
+  /**
+   * Drop old events, and subscriptions nobody has come back for. Called periodically by the server.
+   *
+   * F213: a subscription stays until its agent detaches. A session waiting now is seen now; one that is not waiting (its
+   * app closed, the computer asleep) is kept for `limits.subscription_idle_ms` - the event retention period unless set,
+   * as its events are kept that long too. It used to be 6 hours, which removed sessions that had simply waited all night.
+   */
+  sweep({ subscriptionIdleMs = this.limits.subscription_idle_ms ?? (this.limits.retention_days ?? 30) * 86_400_000 } = {}) {
     const now = this.now();
+    for (const subId of this.waiters.keys()) this.store.touchSubscription(subId, now);
     for (const sub of this.store.staleSubscriptions(now - subscriptionIdleMs)) {
       if (!this.waiters.has(sub.id)) this.#remove(sub);
     }

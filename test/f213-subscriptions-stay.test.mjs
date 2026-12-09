@@ -103,6 +103,8 @@ test("a session whose subscription is gone anyway re-attaches by itself when it 
   const woke = await hook;
   assert.equal(woke.code, 2, woke.stderr);
   assert.match(woke.stderr, /are you still there\?/);
+  const first = woke.stderr.match(/id (evt_\S+)/)[1];
+  await call("listener_ack", { session: "claude:r1", event_ids: [first] });
 
   // listener_wait (hosts that poll) does the same.
   env.broker.bus.sweep({ subscriptionIdleMs: -1 });

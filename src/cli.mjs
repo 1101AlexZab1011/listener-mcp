@@ -1,6 +1,7 @@
 // @ts-check
 // `listener-mcp <command>`: run the broker, wire projects to agents, and poke
 // at the bus from a shell.
+import { forgetAttach } from "./attachments.mjs";
 import { parseArgs } from "node:util";
 import { basename, resolve } from "node:path";
 import { homedir } from "node:os";
@@ -291,6 +292,8 @@ const commands = {
     const { values } = parseArgs({ args, options: { agent: { type: "string" }, group: { type: "string" }, credential: { type: "string" } } });
     const client = await adminClient(values);
     const subs = (await client.subscriptions({ agent: values.agent })).filter((sub) => !values.group || sub.group === values.group);
+    // F213: forgotten too, so the session's listener does not attach it again.
+    if (values.agent) await forgetAttach(values.agent, values.group ?? null);
     for (const sub of subs) await client.detach(sub.id);
     out({ detached: subs.map((sub) => sub.group) });
   },

@@ -6,7 +6,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { agentIdentities, attachSession, ensureBroker, formatEvents, identityAllowed, identityForApp, sessionIdentities, waitForSession } from "../agent.mjs";
+import { agentIdentities, attachSession, ensureBroker, formatEvents, identityAllowed, identityForApp, sessionIdentities, waitListening } from "../agent.mjs";
+import { forgetAttach, reattach, rememberAttach } from "../attachments.mjs";
 import { instanceOf, instanceOfGroup } from "../apps.mjs";
 import { hostOfAgent } from "../hosts/index.mjs";
 import { MCP_INSTRUCTIONS } from "../answer-rule.mjs";
@@ -34,7 +35,11 @@ export async function runMcpServer({ cwd = process.cwd(), env = process.env } = 
   // subscription must not look abandoned. The heartbeat covers both.
   const heartbeat = setInterval(async () => {
     try {
-      for (const agent of sessions) for (const identity of await holding(agent)) for (const sub of identity.subscriptions) await identity.client.touch(sub.id);
+      for (const agent of sessions) {
+        // F213: a session of this process whose subscription went attaches again to what it had (unless it detached).
+        await reattach(agent, { identities: (await context()).identities, env }).catch(() => []);
+        for (const identity of await holding(agent)) for (const sub of identity.subscriptions) await identity.client.touch(sub.id);
+      }
     } catch { /* broker restarting; next beat retries */ }
   }, HEARTBEAT_MS);
   heartbeat.unref();
@@ -89,13 +94,15 @@ export async function runMcpServer({ cwd = process.cwd(), env = process.env } = 
     }
     const result = await attachSession(identity.client, { agent, project: app ? null : ctx.project, app, instance, group, channels, from, mode, takeover });
     sessions.add(agent);
+    // F213: kept, so the session attaches again by itself if this subscription is ever gone.
+    await rememberAttach(agent, { credential: identity.name, group: result.group.name, channels: result.group.channels, mode, exclusive: result.group.exclusive }, env);
     // single_instance: the agent leaves its other instances of this app, only once the new attach succeeded.
     const left = [];
     if (app?.single_instance) {
       const target = instanceOf(app, instance).group;
       for (const held of await holding(agent)) {
         for (const sub of held.subscriptions) {
-          if (sub.group !== target && instanceOfGroup(app, sub.group)) { await held.client.detach(sub.id); left.push(sub.group); }
+          if (sub.group !== target && instanceOfGroup(app, sub.group)) { await forgetAttach(agent, sub.group, env); await held.client.detach(sub.id); left.push(sub.group); }
         }
       }
     }
@@ -110,6 +117,8 @@ export async function runMcpServer({ cwd = process.cwd(), env = process.env } = 
     inputSchema: { session, group: z.string().optional() },
   }, tool(async ({ session: agent, group }) => {
     const left = [];
+    // F213: forgotten first, so the session is not attached again.
+    await forgetAttach(agent, group ?? null, env);
     for (const identity of await holding(agent)) {
       for (const sub of identity.subscriptions.filter((entry) => !group || entry.group === group)) {
         await identity.client.detach(sub.id);
@@ -130,11 +139,11 @@ export async function runMcpServer({ cwd = process.cwd(), env = process.env } = 
     annotations: { readOnlyHint: false },
   }, tool(async ({ session: agent, wait_seconds, max }) => {
     sessions.add(agent);
-    const identities = await holding(agent);
-    if (!identities.length) return text("This session is not attached. Call listener_attach first.");
     const budgetMs = wait_seconds < 0 ? 86_400_000 : wait_seconds * 1000;
     const waiter = `mcp-${randomUUID()}`;
-    const result = await waitForSession(identities, agent, { budgetMs, waiter, max });
+    // F213: attached again first if its subscription is gone (unless it detached).
+    const result = await waitListening((await context()).identities, agent, { budgetMs, waiter, max, env });
+    if (result.ended === "not_found") return text("This session is not attached. Call listener_attach first.");
     if (result.events) return text(formatEvents(result.events, { agent }));
     if (result.ended === "timeout") return text("No events yet. Call listener_wait again to keep listening.");
     return text(`The wait ended (${result.ended}). This session is no longer listening.`);

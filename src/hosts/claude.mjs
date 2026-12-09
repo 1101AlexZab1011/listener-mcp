@@ -9,7 +9,8 @@
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { runSync } from "../command.mjs";
-import { agentIdentities, attachSession, formatEvents, sessionIdentities, waitForSession } from "../agent.mjs";
+import { agentIdentities, attachSession, formatEvents, sessionIdentities, waitListening } from "../agent.mjs";
+import { reattach, rememberAttach } from "../attachments.mjs";
 import { RETIRED_SERVER_NAME, SERVER_NAME, installSkill, readJsonFile, removeHooks, renamePermissionRules, renameServerEntry, sessionContext, setHook, serverCommand, writeJsonFile } from "./common.mjs";
 
 const RULE = `mcp__${SERVER_NAME}`;
@@ -97,9 +98,12 @@ export const claude = {
       try {
         const context = await agentIdentities({ cwd });
         ({ project, apps } = context);
+        // F213: a resumed session whose subscription is gone attaches again to what it had.
+        await reattach(agent, { identities: context.identities });
         subscriptions = (await sessionIdentities(context.identities, agent)).flatMap((identity) => identity.subscriptions);
         if (!subscriptions.length && project?.config.auto_attach && context.fallback) {
-          await attachSession(context.fallback.client, { agent, project, mode: "wake" });
+          const attached = await attachSession(context.fallback.client, { agent, project, mode: "wake" });
+          await rememberAttach(agent, { credential: context.fallback.name, group: attached.group.name, channels: attached.group.channels, mode: "wake", exclusive: attached.group.exclusive });
           subscriptions = await context.fallback.client.subscriptions({ agent });
         }
       } catch { /* broker down: still tell the model who it is */ }
@@ -109,11 +113,10 @@ export const claude = {
     async stop(input, { cwd, budgetS }) {
       if (!input.session_id) return { exitCode: 0 };
       const agent = claude.agentId(input.session_id);
-      let identities;
-      try { identities = await sessionIdentities((await agentIdentities({ cwd })).identities, agent); } catch { return { exitCode: 0 }; }
-      if (!identities.length) return { exitCode: 0 };
-
-      const result = await waitForSession(identities, agent, { budgetMs: budgetS * 1000, waiter: randomUUID() });
+      // F213: a session whose subscription is gone attaches again to what it had (unless it detached), then waits.
+      let result;
+      try { result = await waitListening((await agentIdentities({ cwd })).identities, agent, { budgetMs: budgetS * 1000, waiter: randomUUID() }); } catch { return { exitCode: 0 }; }
+      if (result.ended === "not_found") return { exitCode: 0 };
       if (result.events) return { exitCode: 2, stderr: formatEvents(result.events, { agent }) };
       if (result.ended === "timeout") {
         // The hook is about to be killed by its own timeout. Waking the model

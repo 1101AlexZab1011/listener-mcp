@@ -3,6 +3,7 @@
 // connecting to (and if needed starting) the broker, the credentials a session
 // acts with, attaching with a project's or an app's defaults, and rendering
 // events as text a model can act on.
+import { attachmentsOf, reattach } from "./attachments.mjs";
 import { spawn } from "node:child_process";
 import { openSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -197,6 +198,23 @@ export async function readStdinJson() {
   const text = Buffer.concat(chunks).toString("utf8").trim();
   if (!text) return {};
   try { return JSON.parse(text); } catch { return {}; }
+}
+
+/**
+ * F213: wait for a session's events, first attaching it again to whatever it attached to and no longer holds
+ * (attachments.mjs), and once more if its subscription goes while it waits - unless it detached. `all` is every
+ * identity of this place (agentIdentities). Ends `{ ended: "not_found" }` when the session is attached to nothing.
+ */
+export async function waitListening(all, agent, { budgetMs, waiter, max, signal, env = process.env }) {
+  const deadline = Date.now() + budgetMs;
+  for (let round = 0; ; round++) {
+    await reattach(agent, { identities: all, env }).catch(() => []);
+    const identities = await sessionIdentities(all, agent);
+    if (!identities.length) return { ended: "not_found" };
+    const result = await waitForSession(identities, agent, { budgetMs: Math.max(0, deadline - Date.now()), waiter, max, signal });
+    if ((result.ended !== "not_found" && result.ended !== "detached") || round >= 2 || deadline <= Date.now()) return result;
+    if (!(await attachmentsOf(agent, env)).length) return result;
+  }
 }
 
 /**

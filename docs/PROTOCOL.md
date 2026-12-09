@@ -161,7 +161,13 @@ The response is `{ subscription, group, pending }`.
 - `DELETE /v1/subscriptions/:id`: detach. Leases the subscription holds go
   back to the group.
 - `POST /v1/subscriptions/:id/touch`: keeps the subscription alive and
-  extends its leases. A subscription with no activity for 6 hours is removed.
+  extends its leases. A subscription stays until its agent detaches: a session
+  waiting on `next` counts as seen while it waits and when its wait ends, and one
+  nobody waits on is removed only after `limits.subscription_idle_ms` (the event
+  retention period unless set). A session whose subscription is gone anyway
+  attaches again to what it attached to when it next listens (its hook,
+  `listener_wait`, the MCP server's heartbeat), unless it detached
+  (`attachments.json` in the listener-mcp home).
 
 ## Delivery
 
