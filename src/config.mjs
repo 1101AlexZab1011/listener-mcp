@@ -70,6 +70,9 @@ export const defaultConfig = () => ({
     // A member of an exclusive group counts as gone once it is neither parked,
     // nor holding a lease, nor seen for this long (agents heartbeat every 60 s).
     presence_ms: 180_000,
+    // F213: a subscription nobody waits on is removed after this long. Unset: the event retention period
+    // (retention_days), since a session that waits counts as seen and one that detached is removed at once.
+    // subscription_idle_ms: 30 * 86_400_000,
   },
 });
 
