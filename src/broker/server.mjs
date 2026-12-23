@@ -11,7 +11,7 @@
 // Only /v1/health (no data) and /v1/pair (origin-bound, one-shot) skip step 3.
 import { createServer } from "node:http";
 import { files, readAdminToken, writePrivate } from "../config.mjs";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { errors, PROTOCOL_VERSION, ProtocolError } from "../protocol.mjs";
 import { assertOrigin, generateToken, hashToken, mintToken, requireDelegable, requireScope } from "./auth.mjs";
 import { BlobStore } from "./blobs.mjs";
@@ -124,6 +124,18 @@ export async function startBroker({ config, env = process.env, database, port = 
       store.close();
     },
   };
+}
+
+/** Drop events past their retention and shrink the file. For a stopped broker: `listener-mcp compact`. */
+export async function compactDatabase({ config, env = process.env, database = files(env).database }) {
+  const size = () => statSync(database).size;
+  const before = size();
+  const store = new Store(database);
+  try {
+    const { pruned } = await new Bus({ store, limits: config.limits }).prune({ pauseMs: 0 });
+    store.compact();
+    return { database, removed_events: pruned, bytes_before: before, bytes_after: size() };
+  } finally { store.close(); }
 }
 
 /** Make sure the admin token file exists and its hash is known to the store. */

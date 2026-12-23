@@ -7,7 +7,7 @@ import { basename, resolve } from "node:path";
 import { homedir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { brokerUrl, ensureConfig, files, loadConfig, readAdminToken, readCredential, saveCredential, credentialPath } from "./config.mjs";
-import { ListenerClient } from "./client.mjs";
+import { ListenerClient, ListenerError } from "./client.mjs";
 import { ensureBroker, formatEvents, readStdinJson, connect } from "./agent.mjs";
 import { assertAppName, hasInstances, instanceOf, listApps, loadApp, removeApp, saveApp } from "./apps.mjs";
 import { findProject, writeProject } from "./project.mjs";
@@ -22,6 +22,8 @@ Broker
                                  run the broker as a per-user service (systemd, launchd,
                                  or a logon task on Windows)
   status [pattern]               broker health, groups and who is listening
+  compact                        remove events past their retention and give their space back to the
+                                 disk; only while the broker is stopped
   doctor                         check the setup of this machine and project
 
 Projects
@@ -89,6 +91,15 @@ const commands = {
     if (action === "uninstall") return out({ removed: await service.uninstallService() });
     if (action === "status") return out(await service.serviceStatus());
     throw new Error("Usage: listener-mcp service install|uninstall|status");
+  },
+
+  async compact() {
+    const config = await loadConfig();
+    const url = brokerUrl(config);
+    // Rewriting the file takes seconds, and a running broker would answer nobody meanwhile.
+    if (await new ListenerClient({ url }).health().then(() => true, (error) => error instanceof ListenerError)) throw new Error(`The broker is running on ${url}: stop it first, then run compact and start it again`);
+    const { compactDatabase } = await import("./broker/index.mjs");
+    out(await compactDatabase({ config }));
   },
 
   async status(args) {

@@ -67,6 +67,10 @@ export const defaultConfig = () => ({
     lease_ms: 15 * 60_000,
     max_attempts: 10,
     retention_days: 30,
+    // Channels (patterns) whose events are kept for less. F245: the results of GUI commands (snapshots, page
+    // texts) are read once, yet held three quarters of a 600 MB database; some days of them stay to look into
+    // what went wrong.
+    channel_retention_days: { "mail/gui/commands": 5 },
     // A member of an exclusive group counts as gone once it is neither parked,
     // nor holding a lease, nor seen for this long (agents heartbeat every 60 s).
     presence_ms: 180_000,

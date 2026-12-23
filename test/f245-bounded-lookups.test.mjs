@@ -6,13 +6,17 @@
 // 600 MB file); and a channel's history, from one end until enough was found (LIKE cannot use the channel index). Now
 // each finds its events through an index, and old events are removed a few at a time. test/bench/f245-big-store.mjs measures the same on a 600 MB database.
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { Bus } from "../src/broker/bus.mjs";
 import { Store } from "../src/broker/store.mjs";
+import { startBroker } from "../src/broker/index.mjs";
 import { defaultConfig } from "../src/config.mjs";
 import { matches } from "../src/protocol.mjs";
 import { DAY, fillStore, GUI, RARE } from "./bench/big-store.mjs";
@@ -90,9 +94,8 @@ test("history finds the same events as reading everything would", async (t) => {
   }
 });
 
-test("old events are removed a few at a time, and sooner on a channel that has its own retention", async (t) => {
+test("results of screen commands are kept for days, chats for the whole retention period", async (t) => {
   const { store, bus } = await smallStore(t, { days: 40 });
-  bus.limits = { ...bus.limits, channel_retention_days: { "mail/gui/*": 5 } };
   const oldest = (channel) => Number(store.db.prepare("SELECT MIN(created_at) AS at FROM events WHERE channel = ?").get(channel).at);
   let others = 0;
   const counting = setInterval(() => { others++; }, 1);
@@ -143,4 +146,28 @@ test("a database from before is taken over: what its groups are owed is counted 
   const { subscription } = bus.attach(admin, { agent: "test:1", group: "chat" });
   const { events } = await bus.next(admin, { subscription: subscription.id }, {});
   assert.deepEqual(events.map((event) => event.id), ["evt_3", "evt_4"]);
+});
+
+test("compact gives the space of old events back, and leaves a running broker's database alone", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "listener-mcp-f245-home-"));
+  t.after(() => rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }));
+  const path = join(home, "broker.db");
+  fillStore(path, { events: 4_000, chats: 13, resultBytes: 3_000 });
+  const before = (await stat(path)).size;
+  const env = { ...process.env, LISTENER_MCP_HOME: home };
+  delete env.LISTENER_MCP_URL;
+  const compact = (port) => promisify(execFile)(process.execPath, [fileURLToPath(new URL("../bin/listener-mcp.mjs", import.meta.url)), "compact"], { env: { ...env, LISTENER_MCP_PORT: String(port) }, windowsHide: true });
+
+  const broker = await startBroker({ config: defaultConfig(), env, port: 0 });
+  await assert.rejects(compact(broker.port), /is running/);
+  await broker.close();
+  assert.equal((await stat(path)).size, before, "nothing was rewritten");
+
+  const { stdout } = await compact(broker.port);
+  const after = (await stat(path)).size;
+  assert.ok(after < before / 2, `${before} bytes became ${after}`);
+  assert.equal(JSON.parse(stdout).bytes_after, after);
+  const store = new Store(path);
+  assert.equal(store.seqsBefore([GUI], LAST, 10).length, 10, "the recent ones are there");
+  store.close();
 });

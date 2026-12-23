@@ -243,7 +243,7 @@ MCP tools available to the agent: `listener_attach`, `listener_detach`,
 ## Command line
 
 ```text
-listener-mcp broker | service install|uninstall|status | status | doctor
+listener-mcp broker | service install|uninstall|status | status | compact | doctor
 listener-mcp init [--user] | uninstall [--user] | app add|list|remove
 listener-mcp token create|list|revoke | pair
 listener-mcp publish <channel> [text] | events <pattern> [--follow]
