@@ -96,6 +96,10 @@ Returns `{ "events": [...] }`, oldest first. Use `before=<seq>` instead of
 `after` to page backwards from the end; results are still returned oldest
 first. `limit` is at most 500.
 
+Events are kept for `limits.retention_days` (30). `limits.channel_retention_days`
+in `config.json` keeps the channels matching a pattern for less; unless set, it
+is `{ "mail/gui/commands": 5 }`.
+
 ### `GET /v1/events/:id`
 
 Returns the event plus `replies`: the events whose `reply_to` is this event.

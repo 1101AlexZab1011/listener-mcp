@@ -426,4 +426,7 @@ export class Store {
     });
     return { pruned, done: seq == null };
   }
+
+  /** Give the space of removed events back to the disk. Rewrites the file: only with no broker running. */
+  compact() { this.db.exec("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);"); }
 }
