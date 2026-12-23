@@ -5,9 +5,14 @@
 // The store is deliberately dumb: it runs SQL and maps rows. Delivery policy
 // (leases, retries, who may see what) lives in bus.mjs, so a different backend
 // only has to reimplement this file's methods.
+//
+// The database is synchronous: while a query runs, the broker answers nobody. So
+// every query on events and deliveries goes through an index and reads about as
+// much as it returns, however old and large the table is (F245).
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { matches } from "../protocol.mjs";
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -91,23 +96,11 @@ CREATE TABLE IF NOT EXISTS blobs (
 const json = (value) => JSON.stringify(value);
 const parse = (text, fallback) => { try { return JSON.parse(text); } catch { return fallback; } };
 
-/** Channels a set of patterns can reach, as SQL prefixes (null = everything). */
-function prefixes(patterns) {
-  const result = [];
-  for (const pattern of patterns) {
-    const parts = pattern.split("/");
-    const literal = [];
-    for (const part of parts) { if (part === "*" || part === "**") break; literal.push(part); }
-    if (!literal.length) return null;
-    result.push(literal.join("/"));
-  }
-  return result;
-}
-
-function channelFilter(patterns, params) {
-  const list = prefixes(patterns);
-  if (!list) return "1";
-  return `(${list.map((prefix) => { params.push(prefix, `${prefix}/%`); return "(e.channel = ? OR e.channel LIKE ?)"; }).join(" OR ")})`;
+/** The part of a pattern before its first wildcard: "mail/chat" of "mail/chat/**", "" of "*\/x". */
+function literalPrefix(pattern) {
+  const parts = pattern.split("/");
+  const wild = parts.findIndex((part) => part === "*" || part === "**");
+  return (wild < 0 ? parts : parts.slice(0, wild)).join("/");
 }
 
 export class Store {
@@ -115,7 +108,9 @@ export class Store {
   constructor(path) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    // Moving the write-ahead log into the database is part of some commit, and that commit's caller waits for it:
+    // a tenth of the usual log at a time keeps that to some 20-40 ms (F245).
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 100; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
     this.db.exec(schema);
     // Databases from before exclusive groups lack the column.
     if (!this.db.prepare("PRAGMA table_info(groups)").all().some((column) => column.name === "exclusive")) {
@@ -205,20 +200,56 @@ export class Store {
 
   lastSeq() { return Number(this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS seq FROM events").get()?.seq ?? 0); }
 
-  /** Events on channels a pattern set may reach, oldest first, after `after`. */
-  eventsAfter(patterns, after, limit) {
-    const params = [after];
-    const filter = channelFilter(patterns, params);
-    params.push(limit);
-    return this.db.prepare(`SELECT * FROM events e WHERE e.seq > ? AND ${filter} ORDER BY e.seq LIMIT ?`).all(...params).map((row) => this.#event(row));
+  /** The event numbered `seq`, or null when it has been removed. */
+  eventBySeq(seq) {
+    const row = this.db.prepare("SELECT * FROM events WHERE seq = ?").get(seq);
+    return row ? this.#event(row) : null;
   }
 
-  /** Newest events first, for history pages that start from the end. */
-  eventsBefore(patterns, before, limit) {
-    const params = [before];
-    const filter = channelFilter(patterns, params);
-    params.push(limit);
-    return this.db.prepare(`SELECT * FROM events e WHERE e.seq < ? AND ${filter} ORDER BY e.seq DESC LIMIT ?`).all(...params).map((row) => this.#event(row));
+  /** Numbers of the events on channels matching any of the patterns, oldest first, after `after`. */
+  seqsAfter(patterns, after, limit) { return this.#seqs(patterns, after, Number.MAX_SAFE_INTEGER, limit, "ASC"); }
+
+  /** The same before `before`, newest first, for history pages that start from the end. */
+  seqsBefore(patterns, before, limit) { return this.#seqs(patterns, 0, before, limit, "DESC"); }
+
+  /** Up to `limit` numbers with after < seq < before on matching channels, from one end. Reads no event's data. */
+  #seqs(patterns, after, before, limit, order) {
+    if (patterns.includes("**")) {
+      return this.db.prepare(`SELECT seq FROM events WHERE seq > ? AND seq < ? ORDER BY seq ${order} LIMIT ?`).all(after, before, limit).map((row) => Number(row.seq));
+    }
+    // Catching up, as a chat does every second: hardly anything is newer, on any channel.
+    if (order === "ASC" && this.lastSeq() - after <= 500) {
+      return this.db.prepare("SELECT seq, channel FROM events WHERE seq > ? AND seq < ? ORDER BY seq LIMIT 500").all(after, before)
+        .filter((row) => patterns.some((pattern) => matches(pattern, String(row.channel)))).slice(0, limit).map((row) => Number(row.seq));
+    }
+    // One channel at a time from the (channel, seq) index, which holds all it takes to pick the page.
+    // Once a page is full, later channels are asked only for what would enter it.
+    const find = this.db.prepare(`SELECT seq FROM events WHERE channel = ? AND seq > ? AND seq < ? ORDER BY seq ${order} LIMIT ?`);
+    let picked = [];
+    for (const channel of this.channels(patterns)) {
+      const found = find.all(channel, after, before, limit).map((row) => Number(row.seq));
+      if (!found.length) continue;
+      picked = [...picked, ...found].sort(order === "ASC" ? (a, b) => a - b : (a, b) => b - a).slice(0, limit);
+      if (picked.length === limit) { if (order === "ASC") before = picked[limit - 1]; else after = picked[limit - 1]; }
+    }
+    return picked;
+  }
+
+  /** The channels with events that match any of the patterns: one index step per channel, however many events. */
+  channels(patterns) {
+    const found = new Set();
+    for (const pattern of patterns) {
+      const prefix = literalPrefix(pattern);
+      if (prefix === pattern) { found.add(pattern); continue; }
+      // Below "a/b" lie the names from "a/b/" up to "a/b0": "0" comes right after "/". Channels are ASCII.
+      const [from, to] = prefix ? [`${prefix}/`, `${prefix}0`] : ["", "\u007f"];
+      const below = this.db.prepare(`WITH RECURSIVE names (name) AS (
+          SELECT MIN(channel) FROM events WHERE channel >= ? AND channel < ?
+          UNION ALL SELECT (SELECT MIN(channel) FROM events WHERE channel > name AND channel < ?) FROM names WHERE name IS NOT NULL)
+        SELECT name FROM names WHERE name IS NOT NULL`).all(from, to, to).map((row) => String(row.name));
+      for (const channel of prefix ? [prefix, ...below] : below) if (matches(pattern, channel)) found.add(channel);
+    }
+    return [...found];
   }
 
   repliesTo(eventId) {
@@ -308,17 +339,21 @@ export class Store {
    * with an expired lease. Events addressed to another agent are skipped.
    */
   deliverable(group, agent, now, limit) {
-    return this.db.prepare(`SELECT e.*, d.attempts AS attempts FROM deliveries d JOIN events e ON e.seq = d.event_seq
-      WHERE d.group_name = ?
-        AND (d.state = 'pending' OR (d.state = 'leased' AND d.lease_until <= ?))
-        AND (e.expires_at IS NULL OR e.expires_at > ?)
-        AND (e.to_agent IS NULL OR e.to_agent = ?)
-      ORDER BY d.event_seq LIMIT ?`).all(group, now, now, agent, limit).map((row) => ({ ...this.#event(row), attempts: Number(row.attempts ?? 0) }));
+    // The state is asked for by name, so the delivered ones - nearly all of them - are not looked through.
+    const open = this.db.prepare(`SELECT event_seq, attempts FROM deliveries
+      WHERE group_name = ? AND state IN ('pending', 'leased') AND (state = 'pending' OR lease_until <= ?) ORDER BY event_seq`).all(group, now);
+    const found = [];
+    for (const { event_seq: seq, attempts } of open) {
+      if (found.length >= limit) break;
+      const event = /** @type {any} */ (this.eventBySeq(seq));
+      if ((event.expires_at == null || event.expires_at > now) && (event.to_agent == null || event.to_agent === agent)) found.push({ ...event, attempts: Number(attempts ?? 0) });
+    }
+    return found;
   }
 
   pendingCount(group, now) {
     return Number(this.db.prepare(`SELECT COUNT(*) AS n FROM deliveries d JOIN events e ON e.seq = d.event_seq
-      WHERE d.group_name = ? AND (d.state = 'pending' OR (d.state = 'leased' AND d.lease_until <= ?)) AND (e.expires_at IS NULL OR e.expires_at > ?)`).get(group, now, now)?.n ?? 0);
+      WHERE d.group_name = ? AND d.state IN ('pending', 'leased') AND (d.state = 'pending' OR d.lease_until <= ?) AND (e.expires_at IS NULL OR e.expires_at > ?)`).get(group, now, now)?.n ?? 0);
   }
 
   lease({ seq, group, subscriptionId, agent, leaseUntil, now }) {
@@ -364,13 +399,31 @@ export class Store {
     return row ? { ...row, size: Number(row.size), created_at: Number(row.created_at) } : null;
   }
 
-  oldBlobs(before) { return this.db.prepare("SELECT * FROM blobs WHERE created_at < ?").all(before); }
+  /** Some of the oldest blobs created before `before`; stored as they come, so the oldest are the first. */
+  oldBlobs(before) { return this.db.prepare("SELECT * FROM blobs ORDER BY rowid LIMIT 50").all().filter((row) => Number(row.created_at) < before); }
   deleteBlob(id) { this.db.prepare("DELETE FROM blobs WHERE id = ?").run(id); }
 
   // --- retention ----------------------------------------------------------------------
 
-  /** Drop old events; their delivery rows go with them (ON DELETE CASCADE). */
-  pruneEvents(before) {
-    return Number(this.db.prepare("DELETE FROM events WHERE created_at < ? OR (expires_at IS NOT NULL AND expires_at < ?)").run(before, before).changes);
+  /**
+   * Remove the oldest events created before `before`, on one channel or on all; their delivery rows go with them
+   * (ON DELETE CASCADE). One call stops after `budgetMs`, so requests are answered between calls however slow the
+   * disk is; `done` says nothing old is left.
+   *
+   * Events are numbered as they come, so the oldest are the first ones: the first that is not old ends the search.
+   * Searching by date read the whole table: created_at lies behind each event's data.
+   */
+  pruneEvents(before, { channel = null, budgetMs = 5 } = {}) {
+    const oldest = this.db.prepare(`SELECT seq, created_at FROM events ${channel == null ? "" : "WHERE channel = ?"} ORDER BY seq LIMIT 1`);
+    const next = () => { const row = channel == null ? oldest.get() : oldest.get(channel); return row && Number(row.created_at) < before ? row.seq : null; };
+    const until = performance.now() + budgetMs;
+    let seq = next();
+    if (seq == null) return { pruned: 0, done: true };
+    const remove = this.db.prepare("DELETE FROM events WHERE seq = ?");
+    let pruned = 0;
+    this.transaction(() => {
+      while (seq != null) { remove.run(seq); pruned++; if (performance.now() >= until) break; seq = next(); }
+    });
+    return { pruned, done: seq == null };
   }
 }

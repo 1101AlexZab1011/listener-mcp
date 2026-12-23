@@ -96,8 +96,13 @@ export async function startBroker({ config, env = process.env, database, port = 
   server.timeout = 0;
   server.keepAliveTimeout = 5_000;
 
+  let pruning = null;
   const sweep = setInterval(() => {
     try { bus.sweep(); } catch (error) { log(`sweep failed: ${error}`); }
+    // The first one after an upgrade may have weeks to remove: the next waits for it.
+    pruning ??= bus.prune()
+      .then(({ pruned }) => { if (pruned) log(`removed ${pruned} events past their retention`); }, (error) => log(`prune failed: ${error}`))
+      .finally(() => { pruning = null; });
     blobs.prune(Date.now() - config.limits.retention_days * 86_400_000).catch((error) => log(`blob prune failed: ${error}`));
   }, 5 * 60_000);
   sweep.unref();
@@ -113,6 +118,7 @@ export async function startBroker({ config, env = process.env, database, port = 
     async close() {
       clearInterval(sweep);
       bus.close();
+      await pruning;
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(() => resolve(undefined)));
       store.close();
@@ -203,10 +209,10 @@ function buildRoutes({ bus, store, blobs, config }) {
     }
     return { status: 201, body: event };
   });
-  router.add("GET", "/v1/events", ({ url, principal }) => {
+  router.add("GET", "/v1/events", async ({ url, principal }) => {
     const channel = url.searchParams.get("channel") ?? "**";
     const before = url.searchParams.get("before");
-    return { events: bus.history(principal, { channel, after: int(url.searchParams.get("after"), 0), before: before == null ? null : int(before, null), limit: int(url.searchParams.get("limit"), 100) }) };
+    return { events: await bus.history(principal, { channel, after: int(url.searchParams.get("after"), 0), before: before == null ? null : int(before, null), limit: int(url.searchParams.get("limit"), 100) }) };
   });
   router.add("GET", "/v1/events/:id", ({ principal }, { id }) => bus.event(principal, id));
 

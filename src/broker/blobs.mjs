@@ -71,9 +71,11 @@ export class BlobStore {
   }
 
   async prune(before) {
-    for (const blob of this.store.oldBlobs(before)) {
-      await rm(String(blob.path), { force: true });
-      this.store.deleteBlob(blob.id);
+    for (let old; (old = this.store.oldBlobs(before)).length;) {
+      for (const blob of old) {
+        await rm(String(blob.path), { force: true });
+        this.store.deleteBlob(blob.id);
+      }
     }
   }
 }
