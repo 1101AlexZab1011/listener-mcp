@@ -59,7 +59,7 @@ const groupWire = (group) => ({ name: group.name, channels: group.patterns, dura
 
 export class Bus {
   /**
-   * @param {{ store: import("./store.mjs").Store, limits: Record<string, number>, clock?: () => number }} options
+   * @param {{ store: import("./store.mjs").Store, limits: Record<string, any>, clock?: () => number }} options
    */
   constructor({ store, limits, clock = Date.now }) {
     this.store = store;
@@ -71,6 +71,7 @@ export class Bus {
     this.retired = new Map();
     /** @type {Map<string, Set<() => void>>} */
     this.replyWaiters = new Map();
+    this.closed = false;
   }
 
   // --- publishing -------------------------------------------------------------
@@ -145,26 +146,26 @@ export class Bus {
     return { ...toWire(event), replies: this.store.repliesTo(event.id).filter((reply) => canRead(principal, reply.channel)).map(toWire) };
   }
 
-  history(principal, { channel, after, before, limit }) {
+  /** A page of events, oldest first. Read in short turns: 500 events from a cold disk take a tenth of a second (F245). */
+  async history(principal, { channel, after, before, limit }) {
     const pattern = assertPattern(channel);
     requirePattern(principal, "read", pattern);
     const size = Math.min(Math.max(Number(limit ?? 100), 1), 500);
-    const collect = (fetch, cursor, forward) => {
-      const out = [];
-      while (out.length < size) {
-        const batch = fetch(cursor);
-        if (!batch.length) break;
-        for (const event of batch) if (matches(pattern, event.channel)) out.push(event);
-        cursor = batch[batch.length - 1].seq;
-        if (batch.length < size) break;
+    const seqs = before != null
+      ? this.store.seqsBefore([pattern], Number(before), size).reverse()
+      : this.store.seqsAfter([pattern], Number(after ?? 0), size);
+    const page = [];
+    let turn = performance.now();
+    for (const seq of seqs) {
+      if (performance.now() - turn >= 10) {
+        await new Promise((resolve) => setImmediate(resolve));
+        if (this.closed) break;
+        turn = performance.now();
       }
-      const page = out.slice(0, size);
-      return forward ? page : page.reverse();
-    };
-    if (before != null) {
-      return collect((cursor) => this.store.eventsBefore([pattern], cursor, size), Number(before), false).map(toWire);
+      const event = this.store.eventBySeq(seq); // null: removed since
+      if (event) page.push(toWire(event));
     }
-    return collect((cursor) => this.store.eventsAfter([pattern], cursor, size), Number(after ?? 0), true).map(toWire);
+    return page;
   }
 
   /** Resolve when a reply to `eventId` exists, or after `ms`. */
@@ -226,12 +227,13 @@ export class Bus {
   #backfill(group, patterns, now) {
     let cursor = 0;
     for (;;) {
-      const batch = this.store.eventsAfter(patterns, cursor, 500);
+      const batch = this.store.seqsAfter(patterns, cursor, 500);
       if (!batch.length) return;
-      for (const event of batch) {
-        if (patterns.some((pattern) => matches(pattern, event.channel)) && (!event.expires_at || event.expires_at > now)) this.store.addPending(event.seq, [group], now);
+      for (const seq of batch) {
+        const event = /** @type {any} */ (this.store.eventBySeq(seq));
+        if (!event.expires_at || event.expires_at > now) this.store.addPending(event.seq, [group], now);
       }
-      cursor = batch[batch.length - 1].seq;
+      cursor = batch[batch.length - 1];
     }
   }
 
@@ -546,7 +548,7 @@ export class Bus {
   // --- housekeeping ------------------------------------------------------------------------
 
   /**
-   * Drop old events, and subscriptions nobody has come back for. Called periodically by the server.
+   * Drop subscriptions nobody has come back for. Called periodically by the server, with prune().
    *
    * F213: a subscription stays until its agent detaches. A session waiting now is seen now; one that is not waiting (its
    * app closed, the computer asleep) is kept for `limits.subscription_idle_ms` - the event retention period unless set,
@@ -558,10 +560,33 @@ export class Bus {
     for (const sub of this.store.staleSubscriptions(now - subscriptionIdleMs)) {
       if (!this.waiters.has(sub.id)) this.#remove(sub);
     }
-    return { pruned: this.store.pruneEvents(now - this.limits.retention_days * 86_400_000) };
+  }
+
+  /**
+   * Drop events older than `limits.retention_days`, or than the shorter time `limits.channel_retention_days` gives
+   * their channel. A few at a time with a pause between, so requests are answered while it runs (F245).
+   */
+  async prune({ pauseMs = 10 } = {}) {
+    const now = this.now();
+    const days = (count) => now - count * 86_400_000;
+    const rules = [{ channel: null, before: days(this.limits.retention_days ?? 30) }];
+    for (const [pattern, keep] of Object.entries(this.limits.channel_retention_days ?? {})) {
+      for (const channel of this.store.channels([pattern])) rules.push({ channel, before: days(keep) });
+    }
+    let pruned = 0;
+    for (const { channel, before } of rules) {
+      while (!this.closed) {
+        const step = this.store.pruneEvents(before, { channel });
+        pruned += step.pruned;
+        if (step.done) break;
+        await new Promise((resolve) => setTimeout(resolve, pauseMs));
+      }
+    }
+    return { pruned };
   }
 
   close() {
+    this.closed = true;
     for (const subId of [...this.waiters.keys()]) this.#endWaiter(subId, "detached");
   }
 }
